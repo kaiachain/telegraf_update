@@ -86,6 +86,17 @@ urls = [ "http://localhost:61001/metrics" ]
 EOF
 }
 
+# ── The canonical CN name: lower case, and anything after the last "-cn"
+# dropped (e.g. "ABC-CN01" -> "abc-cn", "abc-cn-1" -> "abc-cn"). A name with
+# no "-cn" is only lower-cased. ──────────────────────────────────────────────
+normalize_hostname() {
+    local h="${1,,}"
+    case "$h" in
+        *-cn*) h="${h%-cn*}-cn" ;;
+    esac
+    echo "$h"
+}
+
 # ── Find the existing per-node conf under telegraf.d/, if any. ─────────────
 find_target_conf() {
     local f
@@ -143,6 +154,38 @@ migrate_node_conf() {
     rm -f "${target}.tmp"
 
     info "Migrated ${target} (hostname=${hostname_val}, exe=${exe_val}, backup: ${backup})"
+    CHANGED=1
+}
+
+# ── Rewrite the hostname in kaia.conf/klaytn.conf to its canonical form
+# (normalize_hostname). Runs after migrate_node_conf, so it also fixes nodes
+# that were migrated earlier. Only the hostname line changes. ───────────────
+normalize_node_conf_hostname() {
+    local target hostname_val new_val
+    target="$(find_target_conf)"
+    [ -n "$target" ] || return 0
+    hostname_val=$(sed -n 's/^[[:space:]]*hostname[[:space:]]*=[[:space:]]*"\(.*\)"[[:space:]]*$/\1/p' "$target" | head -n1)
+    [ -n "$hostname_val" ] || return 0
+    new_val="$(normalize_hostname "$hostname_val")"
+    if [ "$new_val" = "$hostname_val" ]; then
+        info "hostname \"${hostname_val}\" is already canonical"
+        return
+    fi
+
+    local backup
+    backup="${target}.bak.$(date +%Y%m%d%H%M%S)"
+    cp -p "$target" "$backup"
+    # Same quoting as the read above; the old value is matched literally.
+    awk -v old="$hostname_val" -v new="$new_val" '
+        !done && $0 ~ /^[[:space:]]*hostname[[:space:]]*=/ && index($0, "\"" old "\"") {
+            sub(/"[^"]*"/, "\"" new "\""); done = 1
+        }
+        { print }
+    ' "$backup" > "${target}.tmp"
+    cp "${target}.tmp" "$target"
+    rm -f "${target}.tmp"
+
+    info "Renamed hostname in ${target}: ${hostname_val} -> ${new_val} (backup: ${backup})"
     CHANGED=1
 }
 
@@ -407,9 +450,13 @@ install_log_shipper() {
     local legacy=0
     has_legacy_log_shipper && legacy=1
 
+    # Already set up, unless its instance is not the canonical name yet.
+    local current_instance
+    current_instance="$(legacy_conf_value 'Record[[:space:]]\{1,\}instance')"
     if [ "$legacy" -eq 0 ] \
         && systemctl is-active "$FLUENTBIT_SERVICE" > /dev/null 2>&1 \
-        && grep -qF "$LOG_CONF_MARKER" "$FLUENTBIT_MAIN_CONF" 2> /dev/null; then
+        && grep -qF "$LOG_CONF_MARKER" "$FLUENTBIT_MAIN_CONF" 2> /dev/null \
+        && [ "$current_instance" = "$(normalize_hostname "$current_instance")" ]; then
         info "${FLUENTBIT_SERVICE} already active with this script's config — skip log shipper setup."
         return
     fi
@@ -429,10 +476,12 @@ install_log_shipper() {
 
     # Keep the instance an existing kaia-logs.conf already ships under (a
     # migrated node keeps its log stream); otherwise use the telegraf
-    # hostname, same as the metrics side.
+    # hostname, same as the metrics side. Either way in its canonical form,
+    # the same name normalize_node_conf_hostname gives the metrics side.
     local instance ts main_backup="" log_backup=""
-    instance="$(legacy_conf_value 'Record[[:space:]]\{1,\}instance')"
+    instance="$current_instance"
     [ -n "$instance" ] || instance="$(get_node_instance)"
+    instance="$(normalize_hostname "$instance")"
 
     ts="$(date +%Y%m%d%H%M%S)"
     mkdir -p "$FLUENTBIT_CONF_DIR" "$FLUENTBIT_STORAGE_DIR"
@@ -497,6 +546,7 @@ main() {
     command -v telegraf > /dev/null 2>&1 || die "telegraf not found"
 
     migrate_node_conf
+    normalize_node_conf_hostname
     patch_agent_intervals
     install_fluent_bit
     install_log_shipper
