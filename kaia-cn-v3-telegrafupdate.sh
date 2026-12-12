@@ -217,21 +217,30 @@ detect_node_address() {
         return
     fi
 
-    # IPC socket candidates: the live process's --ipcpath/--datadir, the
-    # daemon conf's DATA_DIR, then the usual install path.
-    pid=$(systemctl show kcnd --property=MainPID --value 2>/dev/null || echo "")
-    if [ -n "$pid" ] && [ "$pid" != "0" ] && [ -f "/proc/$pid/cmdline" ]; then
+    # IPC socket candidates. The data directory differs per node (e.g.
+    # /var/kcnd/data, /kaia/kcnd/data), so ask the running process first:
+    #   1. the unix sockets kcn is listening on (ss -xlp), the most direct;
+    #   2. the kcn process's --ipcpath / --datadir (pgrep, or kcnd's MainPID);
+    #   3. DATA_DIR in kcnd.conf; 4. the usual install paths.
+    if command -v ss > /dev/null 2>&1; then
+        while IFS= read -r ipc; do
+            [ -n "$ipc" ] && candidates+=("$ipc")
+        done < <(ss -xlpn 2>/dev/null | awk '/"kcn"/ { for (i = 1; i <= NF; i++) if ($i ~ /\.ipc$/) print $i }' | sort -u)
+    fi
+    for pid in $(pgrep -x kcn 2>/dev/null || true) \
+               $(systemctl show kcnd --property=MainPID --value 2>/dev/null || true); do
+        [ "$pid" != "0" ] && [ -f "/proc/$pid/cmdline" ] || continue
         ipc=$(tr '\0' '\n' < "/proc/$pid/cmdline" | awk '/^--ipcpath$/{getline; print; exit}' || true)
         [ -n "$ipc" ] && candidates+=("$ipc")
         datadir=$(tr '\0' '\n' < "/proc/$pid/cmdline" | awk '/^--datadir$/{getline; print; exit}' || true)
         [ -n "$datadir" ] && candidates+=("${datadir%/}/kaia.ipc" "${datadir%/}/klay.ipc")
-    fi
+    done
     for conf in /etc/kcnd/conf/kcnd.conf /var/kcnd/conf/kcnd.conf; do
         [ -f "$conf" ] || continue
         datadir=$(grep -E '^DATA_DIR=' "$conf" 2>/dev/null | cut -d= -f2 | tr -d '" ' || true)
         [ -n "$datadir" ] && candidates+=("${datadir%/}/kaia.ipc" "${datadir%/}/klay.ipc")
     done
-    candidates+=(/var/kcnd/data/kaia.ipc /var/kcnd/data/klay.ipc)
+    candidates+=(/var/kcnd/data/kaia.ipc /var/kcnd/data/klay.ipc /kaia/kcnd/data/kaia.ipc /kaia/kcnd/data/klay.ipc)
 
     for ipc in "${candidates[@]}"; do
         [ -S "$ipc" ] || continue
