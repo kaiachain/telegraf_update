@@ -3,7 +3,8 @@
 # kaia-cn-v3-telegrafupdate.sh
 # Run on a Mainnet CN node — migrates telegraf.d/{kaia,klaytn}.conf to the v3
 # format (fixed nodetype/network global tags, new metrics InfluxDB target),
-# tunes telegraf.conf's [agent] collection intervals, and installs Fluent Bit
+# tunes telegraf.conf's [agent] collection intervals, adds a kaia_node_info
+# metric carrying this node's address, and installs Fluent Bit
 # as the node's log shipper (the package's stock fluent-bit.service, whose
 # /etc/fluent-bit/fluent-bit.conf only @INCLUDEs /etc/fluent-bit/kaia-logs.conf).
 #
@@ -50,6 +51,8 @@ LEGACY_PREFLIGHT_SCRIPT="/usr/local/bin/kaia-log-shipper-preflight.sh"
 # external-facing port was unified), not a coincidence to preserve.
 LOG_INGEST_HOST="${LOG_INGEST_HOST:-logs.node.kaia.io}"
 LOG_INGEST_PORT="${LOG_INGEST_PORT:-45560}"
+# First line of the kaia_node_info block appended to kaia.conf/klaytn.conf.
+NODE_INFO_MARKER="# kaia node identity -- managed by kaia-cn-v3-telegrafupdate.sh"
 
 info() { printf '\033[0;32m[INFO]\033[0m  %s\n' "$*"; }
 warn() { printf '\033[0;33m[WARN]\033[0m  %s\n' "$*"; }
@@ -198,6 +201,145 @@ normalize_node_conf_hostname() {
     rm -f "${target}.tmp"
 
     info "Renamed hostname in ${target}: ${hostname_val} -> ${new_val} (backup: ${backup})"
+    CHANGED=1
+}
+
+# ── kcnd.conf of this node: the one kcnd's systemd unit / init script names,
+# else the usual locations. Empty when none exists. ────────────────────────
+find_kcnd_conf() {
+    local f unit
+    unit=$(systemctl cat kcnd 2>/dev/null || true)
+    for f in $(printf '%s\n' "$unit" | grep -oE '/[^[:space:]"'\'']*kcnd\.conf' || true) \
+             $(grep -ohE '/[^[:space:]"'\'']*kcnd\.conf' /etc/init.d/kcnd /usr/bin/kcnd 2>/dev/null || true) \
+             /etc/kcnd/conf/kcnd.conf /var/kcnd/conf/kcnd.conf /kaia/kcnd/conf/kcnd.conf; do
+        [ -f "$f" ] && { echo "$f"; return; }
+    done
+}
+
+# ── One KEY=value from kcnd.conf (optional "export", quotes and a trailing
+# comment removed). ─────────────────────────────────────────────────────────
+kcnd_conf_value() {
+    local conf="$1" key="$2"
+    sed -n "s/^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}${key}=//p" "$conf" 2>/dev/null \
+        | tail -n1 | sed 's/[[:space:]]#.*$//; s/^["'\'']//; s/["'\''][[:space:]]*$//; s/[[:space:]]*$//'
+}
+
+# ── This node's address (its node key's address, as in the council list),
+# read once over the local IPC socket with `kcn attach`. No RPC port is used
+# and the node key itself is never read. Empty when it cannot be read. ─────
+NODE_ADDRESS=""
+detect_node_address() {
+    local kcn ipc pid datadir conf out
+    local candidates=()
+    kcn="$(command -v kcn 2>/dev/null || true)"
+    if [ -z "$kcn" ]; then
+        warn "kcn not found on PATH"
+        return
+    fi
+
+    # IPC socket candidates. The data directory differs per node (e.g.
+    # /var/kcnd/data, /kaia/kcnd/data); kcnd.conf's DATA_DIR says where it is:
+    #   1. every *.ipc under DATA_DIR of kcnd.conf;
+    #   2. fallbacks: the unix sockets kcn is listening on (ss -xlp), the kcn
+    #      process's --ipcpath / --datadir, the usual install paths.
+    local kcnd_conf
+    kcnd_conf="$(find_kcnd_conf)"
+    if [ -n "$kcnd_conf" ]; then
+        datadir="$(kcnd_conf_value "$kcnd_conf" DATA_DIR)"
+        if [ -n "$datadir" ]; then
+            info "kcnd.conf: ${kcnd_conf} (DATA_DIR=${datadir})"
+            for ipc in "${datadir%/}"/*.ipc; do
+                [ -S "$ipc" ] && candidates+=("$ipc")
+            done
+        else
+            warn "${kcnd_conf} has no DATA_DIR"
+        fi
+    else
+        warn "kcnd.conf not found"
+    fi
+    if command -v ss > /dev/null 2>&1; then
+        while IFS= read -r ipc; do
+            [ -n "$ipc" ] && candidates+=("$ipc")
+        done < <(ss -xlpn 2>/dev/null | awk '/"kcn"/ { for (i = 1; i <= NF; i++) if ($i ~ /\.ipc$/) print $i }' | sort -u)
+    fi
+    for pid in $(pgrep -x kcn 2>/dev/null || true) \
+               $(systemctl show kcnd --property=MainPID --value 2>/dev/null || true); do
+        [ "$pid" != "0" ] && [ -f "/proc/$pid/cmdline" ] || continue
+        ipc=$(tr '\0' '\n' < "/proc/$pid/cmdline" | awk '/^--ipcpath$/{getline; print; exit}' || true)
+        [ -n "$ipc" ] && candidates+=("$ipc")
+        datadir=$(tr '\0' '\n' < "/proc/$pid/cmdline" | awk '/^--datadir$/{getline; print; exit}' || true)
+        [ -n "$datadir" ] && candidates+=("${datadir%/}/kaia.ipc" "${datadir%/}/klay.ipc")
+    done
+    candidates+=(/var/kcnd/data/kaia.ipc /var/kcnd/data/klay.ipc)
+
+    for ipc in "${candidates[@]}"; do
+        [ -S "$ipc" ] || continue
+        # kaia.* on Kaia nodes, klay.* on older Klaytn ones.
+        out=$(timeout 20 "$kcn" attach --exec 'kaia.nodeAddress' "$ipc" 2>/dev/null || true)
+        printf '%s' "$out" | grep -qE '0x[0-9a-fA-F]{40}' \
+            || out=$(timeout 20 "$kcn" attach --exec 'klay.nodeAddress' "$ipc" 2>/dev/null || true)
+        NODE_ADDRESS=$(printf '%s' "$out" | grep -oE '0x[0-9a-fA-F]{40}' | head -n1 | tr 'A-F' 'a-f' || true)
+        if [ -n "$NODE_ADDRESS" ]; then
+            info "Node address ${NODE_ADDRESS} (via ${ipc})"
+            return
+        fi
+    done
+    warn "Could not read the node address over IPC (tried: ${candidates[*]})"
+}
+
+# ── The kaia_node_info block: one series per node, value 1, tagged with the
+# node address (host/nodetype/network come from the conf's own tags). It maps
+# this host to its GC on the monitoring side. ──────────────────────────────
+render_node_info_block() {
+    local address="$1"
+    printf '%s\n' \
+        "$NODE_INFO_MARKER" \
+        '[[inputs.exec]]' \
+        "  commands = [\"echo kaia_node_info,address=${address} value=1i\"]" \
+        '  data_format = "influx"' \
+        '  interval = "60s"'
+}
+
+# ── Append the kaia_node_info block to kaia.conf/klaytn.conf, or replace it
+# when the address changed. Runs after migrate_node_conf, so nodes migrated
+# earlier get it too. The result is checked with `telegraf --test`; on a
+# failure the previous file is put back. Skips (metrics and logs untouched)
+# when the address cannot be read. ─────────────────────────────────────────
+ensure_node_info_block() {
+    local target backup
+    target="$(find_target_conf)"
+    [ -n "$target" ] || return 0
+
+    detect_node_address
+    if [ -z "$NODE_ADDRESS" ]; then
+        warn "Skip kaia_node_info (metrics and logs are unaffected)."
+        return
+    fi
+    if grep -qF "kaia_node_info,address=${NODE_ADDRESS} " "$target"; then
+        info "kaia_node_info already set for ${NODE_ADDRESS} — skip."
+        return
+    fi
+
+    backup="${target}.bak.$(date +%Y%m%d%H%M%S)"
+    cp -p "$target" "$backup"
+    # Drop an old block (the marker line and the 4 lines after it) and the
+    # trailing blank lines, then append, so re-runs do not pile up blank lines.
+    awk -v m="$NODE_INFO_MARKER" '
+        $0 == m { skip = 5 } skip > 0 { skip--; next }
+        /^[[:space:]]*$/ { blank = blank $0 "\n"; next }
+        { printf "%s", blank; blank = ""; print }
+    ' "$backup" > "${target}.tmp"
+    { echo; render_node_info_block "$NODE_ADDRESS"; } >> "${target}.tmp"
+    cp "${target}.tmp" "$target"
+    rm -f "${target}.tmp"
+
+    if ! timeout 60 telegraf --config "$TELEGRAF_CONF" --config-directory "$CONF_DIR" --test --input-filter exec 2>/dev/null \
+        | grep -qF "kaia_node_info,"; then
+        warn "telegraf --test did not emit kaia_node_info — restoring ${target} from ${backup}."
+        cp -p "$backup" "$target"
+        return
+    fi
+    info "Set kaia_node_info address=${NODE_ADDRESS} in ${target} (backup: ${backup})"
     CHANGED=1
 }
 
@@ -559,6 +701,7 @@ main() {
 
     migrate_node_conf
     normalize_node_conf_hostname
+    ensure_node_info_block
     patch_agent_intervals
     install_fluent_bit
     install_log_shipper
