@@ -204,6 +204,26 @@ normalize_node_conf_hostname() {
     CHANGED=1
 }
 
+# ── kcnd.conf of this node: the one kcnd's systemd unit / init script names,
+# else the usual locations. Empty when none exists. ────────────────────────
+find_kcnd_conf() {
+    local f unit
+    unit=$(systemctl cat kcnd 2>/dev/null || true)
+    for f in $(printf '%s\n' "$unit" | grep -oE '/[^[:space:]"'\'']*kcnd\.conf' || true) \
+             $(grep -ohE '/[^[:space:]"'\'']*kcnd\.conf' /etc/init.d/kcnd /usr/bin/kcnd 2>/dev/null || true) \
+             /etc/kcnd/conf/kcnd.conf /var/kcnd/conf/kcnd.conf /kaia/kcnd/conf/kcnd.conf; do
+        [ -f "$f" ] && { echo "$f"; return; }
+    done
+}
+
+# ── One KEY=value from kcnd.conf (optional "export", quotes and a trailing
+# comment removed). ─────────────────────────────────────────────────────────
+kcnd_conf_value() {
+    local conf="$1" key="$2"
+    sed -n "s/^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}${key}=//p" "$conf" 2>/dev/null \
+        | tail -n1 | sed 's/[[:space:]]#.*$//; s/^["'\'']//; s/["'\''][[:space:]]*$//; s/[[:space:]]*$//'
+}
+
 # ── This node's address (its node key's address, as in the council list),
 # read once over the local IPC socket with `kcn attach`. No RPC port is used
 # and the node key itself is never read. Empty when it cannot be read. ─────
@@ -218,10 +238,25 @@ detect_node_address() {
     fi
 
     # IPC socket candidates. The data directory differs per node (e.g.
-    # /var/kcnd/data, /kaia/kcnd/data), so ask the running process first:
-    #   1. the unix sockets kcn is listening on (ss -xlp), the most direct;
-    #   2. the kcn process's --ipcpath / --datadir (pgrep, or kcnd's MainPID);
-    #   3. DATA_DIR in kcnd.conf; 4. the usual install paths.
+    # /var/kcnd/data, /kaia/kcnd/data); kcnd.conf's DATA_DIR says where it is:
+    #   1. every *.ipc under DATA_DIR of kcnd.conf;
+    #   2. fallbacks: the unix sockets kcn is listening on (ss -xlp), the kcn
+    #      process's --ipcpath / --datadir, the usual install paths.
+    local kcnd_conf
+    kcnd_conf="$(find_kcnd_conf)"
+    if [ -n "$kcnd_conf" ]; then
+        datadir="$(kcnd_conf_value "$kcnd_conf" DATA_DIR)"
+        if [ -n "$datadir" ]; then
+            info "kcnd.conf: ${kcnd_conf} (DATA_DIR=${datadir})"
+            for ipc in "${datadir%/}"/*.ipc; do
+                [ -S "$ipc" ] && candidates+=("$ipc")
+            done
+        else
+            warn "${kcnd_conf} has no DATA_DIR"
+        fi
+    else
+        warn "kcnd.conf not found"
+    fi
     if command -v ss > /dev/null 2>&1; then
         while IFS= read -r ipc; do
             [ -n "$ipc" ] && candidates+=("$ipc")
@@ -235,12 +270,7 @@ detect_node_address() {
         datadir=$(tr '\0' '\n' < "/proc/$pid/cmdline" | awk '/^--datadir$/{getline; print; exit}' || true)
         [ -n "$datadir" ] && candidates+=("${datadir%/}/kaia.ipc" "${datadir%/}/klay.ipc")
     done
-    for conf in /etc/kcnd/conf/kcnd.conf /var/kcnd/conf/kcnd.conf; do
-        [ -f "$conf" ] || continue
-        datadir=$(grep -E '^DATA_DIR=' "$conf" 2>/dev/null | cut -d= -f2 | tr -d '" ' || true)
-        [ -n "$datadir" ] && candidates+=("${datadir%/}/kaia.ipc" "${datadir%/}/klay.ipc")
-    done
-    candidates+=(/var/kcnd/data/kaia.ipc /var/kcnd/data/klay.ipc /kaia/kcnd/data/kaia.ipc /kaia/kcnd/data/klay.ipc)
+    candidates+=(/var/kcnd/data/kaia.ipc /var/kcnd/data/klay.ipc)
 
     for ipc in "${candidates[@]}"; do
         [ -S "$ipc" ] || continue
