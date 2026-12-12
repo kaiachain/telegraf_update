@@ -3,7 +3,8 @@
 # kaia-cn-v3-telegrafupdate.sh
 # Run on a Mainnet CN node — migrates telegraf.d/{kaia,klaytn}.conf to the v3
 # format (fixed nodetype/network global tags, new metrics InfluxDB target),
-# tunes telegraf.conf's [agent] collection intervals, and installs Fluent Bit
+# tunes telegraf.conf's [agent] collection intervals, adds a kaia_node_info
+# metric carrying this node's address, and installs Fluent Bit
 # as the node's log shipper (the package's stock fluent-bit.service, whose
 # /etc/fluent-bit/fluent-bit.conf only @INCLUDEs /etc/fluent-bit/kaia-logs.conf).
 #
@@ -50,6 +51,8 @@ LEGACY_PREFLIGHT_SCRIPT="/usr/local/bin/kaia-log-shipper-preflight.sh"
 # external-facing port was unified), not a coincidence to preserve.
 LOG_INGEST_HOST="${LOG_INGEST_HOST:-logs.node.kaia.io}"
 LOG_INGEST_PORT="${LOG_INGEST_PORT:-45560}"
+# First line of the kaia_node_info block appended to kaia.conf/klaytn.conf.
+NODE_INFO_MARKER="# kaia node identity -- managed by kaia-cn-v3-telegrafupdate.sh"
 
 info() { printf '\033[0;32m[INFO]\033[0m  %s\n' "$*"; }
 warn() { printf '\033[0;33m[WARN]\033[0m  %s\n' "$*"; }
@@ -198,6 +201,106 @@ normalize_node_conf_hostname() {
     rm -f "${target}.tmp"
 
     info "Renamed hostname in ${target}: ${hostname_val} -> ${new_val} (backup: ${backup})"
+    CHANGED=1
+}
+
+# ── This node's address (its node key's address, as in the council list),
+# read once over the local IPC socket with `kcn attach`. No RPC port is used
+# and the node key itself is never read. Empty when it cannot be read. ─────
+NODE_ADDRESS=""
+detect_node_address() {
+    local kcn ipc pid datadir conf out
+    local candidates=()
+    kcn="$(command -v kcn 2>/dev/null || true)"
+    if [ -z "$kcn" ]; then
+        warn "kcn not found on PATH"
+        return
+    fi
+
+    # IPC socket candidates: the live process's --ipcpath/--datadir, the
+    # daemon conf's DATA_DIR, then the usual install path.
+    pid=$(systemctl show kcnd --property=MainPID --value 2>/dev/null || echo "")
+    if [ -n "$pid" ] && [ "$pid" != "0" ] && [ -f "/proc/$pid/cmdline" ]; then
+        ipc=$(tr '\0' '\n' < "/proc/$pid/cmdline" | awk '/^--ipcpath$/{getline; print; exit}' || true)
+        [ -n "$ipc" ] && candidates+=("$ipc")
+        datadir=$(tr '\0' '\n' < "/proc/$pid/cmdline" | awk '/^--datadir$/{getline; print; exit}' || true)
+        [ -n "$datadir" ] && candidates+=("${datadir%/}/kaia.ipc" "${datadir%/}/klay.ipc")
+    fi
+    for conf in /etc/kcnd/conf/kcnd.conf /var/kcnd/conf/kcnd.conf; do
+        [ -f "$conf" ] || continue
+        datadir=$(grep -E '^DATA_DIR=' "$conf" 2>/dev/null | cut -d= -f2 | tr -d '" ' || true)
+        [ -n "$datadir" ] && candidates+=("${datadir%/}/kaia.ipc" "${datadir%/}/klay.ipc")
+    done
+    candidates+=(/var/kcnd/data/kaia.ipc /var/kcnd/data/klay.ipc)
+
+    for ipc in "${candidates[@]}"; do
+        [ -S "$ipc" ] || continue
+        # kaia.* on Kaia nodes, klay.* on older Klaytn ones.
+        out=$(timeout 20 "$kcn" attach --exec 'kaia.nodeAddress' "$ipc" 2>/dev/null || true)
+        printf '%s' "$out" | grep -qE '0x[0-9a-fA-F]{40}' \
+            || out=$(timeout 20 "$kcn" attach --exec 'klay.nodeAddress' "$ipc" 2>/dev/null || true)
+        NODE_ADDRESS=$(printf '%s' "$out" | grep -oE '0x[0-9a-fA-F]{40}' | head -n1 | tr 'A-F' 'a-f' || true)
+        if [ -n "$NODE_ADDRESS" ]; then
+            info "Node address ${NODE_ADDRESS} (via ${ipc})"
+            return
+        fi
+    done
+    warn "Could not read the node address over IPC (tried: ${candidates[*]})"
+}
+
+# ── The kaia_node_info block: one series per node, value 1, tagged with the
+# node address (host/nodetype/network come from the conf's own tags). It maps
+# this host to its GC on the monitoring side. ──────────────────────────────
+render_node_info_block() {
+    local address="$1"
+    printf '%s\n' \
+        "$NODE_INFO_MARKER" \
+        '[[inputs.exec]]' \
+        "  commands = [\"echo kaia_node_info,address=${address} value=1i\"]" \
+        '  data_format = "influx"' \
+        '  interval = "60s"'
+}
+
+# ── Append the kaia_node_info block to kaia.conf/klaytn.conf, or replace it
+# when the address changed. Runs after migrate_node_conf, so nodes migrated
+# earlier get it too. The result is checked with `telegraf --test`; on a
+# failure the previous file is put back. Skips (metrics and logs untouched)
+# when the address cannot be read. ─────────────────────────────────────────
+ensure_node_info_block() {
+    local target backup
+    target="$(find_target_conf)"
+    [ -n "$target" ] || return 0
+
+    detect_node_address
+    if [ -z "$NODE_ADDRESS" ]; then
+        warn "Skip kaia_node_info (metrics and logs are unaffected)."
+        return
+    fi
+    if grep -qF "kaia_node_info,address=${NODE_ADDRESS} " "$target"; then
+        info "kaia_node_info already set for ${NODE_ADDRESS} — skip."
+        return
+    fi
+
+    backup="${target}.bak.$(date +%Y%m%d%H%M%S)"
+    cp -p "$target" "$backup"
+    # Drop an old block (the marker line and the 4 lines after it) and the
+    # trailing blank lines, then append, so re-runs do not pile up blank lines.
+    awk -v m="$NODE_INFO_MARKER" '
+        $0 == m { skip = 5 } skip > 0 { skip--; next }
+        /^[[:space:]]*$/ { blank = blank $0 "\n"; next }
+        { printf "%s", blank; blank = ""; print }
+    ' "$backup" > "${target}.tmp"
+    { echo; render_node_info_block "$NODE_ADDRESS"; } >> "${target}.tmp"
+    cp "${target}.tmp" "$target"
+    rm -f "${target}.tmp"
+
+    if ! timeout 60 telegraf --config "$TELEGRAF_CONF" --config-directory "$CONF_DIR" --test --input-filter exec 2>/dev/null \
+        | grep -qF "kaia_node_info,"; then
+        warn "telegraf --test did not emit kaia_node_info — restoring ${target} from ${backup}."
+        cp -p "$backup" "$target"
+        return
+    fi
+    info "Set kaia_node_info address=${NODE_ADDRESS} in ${target} (backup: ${backup})"
     CHANGED=1
 }
 
@@ -559,6 +662,7 @@ main() {
 
     migrate_node_conf
     normalize_node_conf_hostname
+    ensure_node_info_block
     patch_agent_intervals
     install_fluent_bit
     install_log_shipper
