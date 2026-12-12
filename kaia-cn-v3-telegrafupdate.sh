@@ -127,9 +127,21 @@ migrate_node_conf() {
 
     info "Found existing conf: ${target}"
 
-    if grep -qE '^[[:space:]]*network[[:space:]]*=' "$target"; then
-        info "${target} already has a network tag — already migrated, skip."
+    # Checks the VALUE, not just whether a network line exists. A prior run
+    # (or an older template) can leave network set to something other than
+    # "mainnet" -- a placeholder like "unknown", or a copy-pasted value from
+    # another fleet -- and the old presence-only check treated that as
+    # already migrated, never correcting it. Confirmed live: creder-itcen-cn
+    # shipped with network="unknown" for this exact reason.
+    local network_val
+    network_val=$(sed -n 's/^[[:space:]]*network[[:space:]]*=[[:space:]]*"\(.*\)"[[:space:]]*$/\1/p' "$target" | head -n1)
+
+    if [ "$network_val" = "$NETWORK" ]; then
+        info "${target} already has network = \"${NETWORK}\" — already migrated, skip."
         return
+    fi
+    if [ -n "$network_val" ]; then
+        warn "${target} has network = \"${network_val}\", not \"${NETWORK}\" — re-migrating to fix it."
     fi
 
     local hostname_val exe_val
