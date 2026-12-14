@@ -18,7 +18,7 @@
 # the metrics host the rollout page lists for this GC, either pick it in the
 # page's host picker or set the host explicitly:
 #   curl -sSL .../kaia-cn-v3-telegrafupdate.sh | sudo bash -s -- --host binance-cn
-#   (or METRICS_HOST=binance-cn in the environment)
+#   (or `| sudo METRICS_HOST=binance-cn bash`; set before `sudo`, sudo drops it)
 # =============================================================================
 
 set -euo pipefail
@@ -143,6 +143,12 @@ canonical_host() {
     if [ -n "$h" ]; then echo "${h}-cn"; fi
 }
 
+# ── A fresh backup path for a file. Unique even within one second, so a
+# second change to the same file never overwrites the backup of the first. ─
+new_backup_path() {
+    mktemp "${1}.bak.$(date +%Y%m%d%H%M%S).XXXXXX"
+}
+
 # ── Record a telegraf file this run changed, for restore_telegraf_backups. ─
 record_telegraf_backup() {
     TELEGRAF_BACKUPS+=("$1"$'\t'"$2")
@@ -244,7 +250,7 @@ migrate_node_conf() {
     fi
 
     local backup
-    backup="${target}.bak.$(date +%Y%m%d%H%M%S)"
+    backup="$(new_backup_path "$target")"
     cp -p "$target" "$backup"
     record_telegraf_backup "$target" "$backup"
     # cp (not mv) so $target keeps its original mode/owner/SELinux context.
@@ -272,7 +278,7 @@ normalize_node_conf_hostname() {
     fi
 
     local backup
-    backup="${target}.bak.$(date +%Y%m%d%H%M%S)"
+    backup="$(new_backup_path "$target")"
     cp -p "$target" "$backup"
     record_telegraf_backup "$target" "$backup"
     # Same quoting as the read above; the old value is matched literally.
@@ -405,7 +411,7 @@ ensure_node_info_block() {
         return
     fi
 
-    backup="${target}.bak.$(date +%Y%m%d%H%M%S)"
+    backup="$(new_backup_path "$target")"
     cp -p "$target" "$backup"
     # Drop an old block (the marker line and the 4 lines after it) and the
     # trailing blank lines, then append, so re-runs do not pile up blank lines.
@@ -469,7 +475,7 @@ patch_agent_intervals() {
     fi
 
     local backup
-    backup="${TELEGRAF_CONF}.bak.$(date +%Y%m%d%H%M%S)"
+    backup="$(new_backup_path "$TELEGRAF_CONF")"
     cp -p "$TELEGRAF_CONF" "$backup"
     record_telegraf_backup "$TELEGRAF_CONF" "$backup"
     cp "$tmp" "$TELEGRAF_CONF"
@@ -817,22 +823,29 @@ main() {
     normalize_node_conf_hostname
     ensure_node_info_block
     patch_agent_intervals
-    install_fluent_bit
-    install_log_shipper
 
     if [ "$CHANGED" -eq 1 ]; then
         # The whole telegraf config, as the service will load it, before any
         # reload: a config telegraf cannot parse would stop it on reload and
         # take this node's metrics out. On failure every telegraf file this
         # run changed is put back and telegraf is left running as it was.
+        # telegraf --test also exits 1 when an input fails to gather (e.g.
+        # kcn down mid-upgrade: prometheus refused, procstat lookup_error).
+        # That error ("input plugins recorded N errors") only comes after the
+        # config loaded and every plugin initialised, so it is not a config
+        # problem: warn and reload. Anything else is.
         local test_out
-        if ! test_out=$(timeout 120 telegraf --config "$TELEGRAF_CONF" --config-directory "$CONF_DIR" --test 2>&1 > /dev/null); then
+        if test_out=$(timeout 120 telegraf --config "$TELEGRAF_CONF" --config-directory "$CONF_DIR" --test 2>&1 > /dev/null); then
+            info "telegraf --test passed on the new config"
+        elif grep -qE 'input plugins recorded [0-9]+ errors' <<< "$test_out"; then
+            warn "telegraf --test loaded the new config, but some inputs failed to gather right now (e.g. kcn not running):"
+            printf '%s\n' "$test_out" | grep -E '^[0-9TZ:.-]* E! ' | tail -n 5 >&2 || true
+        else
             warn "telegraf --test failed on the new config:"
             printf '%s\n' "$test_out" | tail -n 20 >&2
             restore_telegraf_backups
-            die "Telegraf config restored; telegraf was not reloaded. Fix the error above and re-run."
+            die "Telegraf config restored; telegraf was not reloaded (Fluent Bit not touched). Fix the error above and re-run."
         fi
-        info "telegraf --test passed on the new config"
         if systemctl is-active telegraf > /dev/null 2>&1; then
             systemctl reload telegraf \
                 && info "telegraf reloaded" \
@@ -843,6 +856,10 @@ main() {
     else
         info "No telegraf config changes made — skip reload."
     fi
+    # Logs after metrics: a run stopped by the telegraf check above leaves
+    # Fluent Bit untouched.
+    install_fluent_bit
+    install_log_shipper
 
     info "Done."
 }
