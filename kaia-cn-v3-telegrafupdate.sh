@@ -11,10 +11,12 @@
 # Usage:
 #   curl -sSL https://raw.githubusercontent.com/kaiachain/telegraf_update/main/kaia-cn-v3-telegrafupdate.sh | sudo bash
 #
-# The node reports metrics and logs as host "<name>-cn". The script derives
-# that from the existing telegraf hostname and stops, changing nothing, when
-# the result is not of that form. Set it explicitly to the metrics host the
-# rollout page lists for this GC:
+# The node reports metrics and logs as host "<name>-cn", derived from the
+# existing telegraf hostname: lower case, characters other than a-z, 0-9 and
+# "-" turned into "-", anything after the last "-cn" dropped, and "-cn"
+# appended when missing. The script prints the result; when it differs from
+# the metrics host the rollout page lists for this GC, either pick it in the
+# page's host picker or set the host explicitly:
 #   curl -sSL .../kaia-cn-v3-telegrafupdate.sh | sudo bash -s -- --host binance-cn
 #   (or METRICS_HOST=binance-cn in the environment)
 # =============================================================================
@@ -121,6 +123,24 @@ normalize_hostname() {
 # node) or, with "_" or ".", dropped by the ingest relabeling altogether. ──
 valid_cn_host() {
     [[ "$1" =~ ^[a-z0-9][a-z0-9-]{0,59}-cn$ ]]
+}
+
+# ── The derived host for a telegraf hostname: normalize_hostname, then any
+# character the ingest side does not accept turned into "-" (so "abc_cn01"
+# and "abc.cn01" become "abc-cn"), and "-cn" appended when missing. Prints
+# nothing when no name is left. ──────────────────────────────────────────
+canonical_host() {
+    local h
+    h="$(normalize_hostname "$1")"
+    h="${h//[^a-z0-9-]/-}"
+    case "$h" in
+        *-cn*) h="${h%-cn*}-cn" ;;
+    esac
+    h="${h%-cn}"
+    while [[ "$h" == -* ]]; do h="${h#-}"; done
+    h="${h:0:60}"
+    while [[ "$h" == *- ]]; do h="${h%-}"; done
+    if [ -n "$h" ]; then echo "${h}-cn"; fi
 }
 
 # ── Record a telegraf file this run changed, for restore_telegraf_backups. ─
@@ -753,20 +773,25 @@ install_log_shipper() {
 }
 
 # ── Decide the host this node reports as, before anything is changed: the
-# explicit --host / METRICS_HOST, else the existing telegraf hostname (or
-# `uname -n` when there is no conf) in canonical form. Stops the run when the
-# result is not a valid "<name>-cn" host. ──────────────────────────────────
+# explicit --host / METRICS_HOST (used as given, so it must already be a
+# valid "<name>-cn"), else canonical_host of the existing telegraf hostname
+# (or `uname -n` when there is no conf). ────────────────────────────────────
 resolve_target_host() {
-    local source
+    local source orig=""
     if [ -n "$METRICS_HOST" ]; then
         TARGET_HOST="$METRICS_HOST"; source="--host / METRICS_HOST"
     else
-        TARGET_HOST="$(normalize_hostname "$(get_node_instance)")"; source="the existing telegraf hostname"
+        orig="$(get_node_instance)"
+        TARGET_HOST="$(canonical_host "$orig")"; source="the telegraf hostname \"${orig}\""
     fi
     if ! valid_cn_host "$TARGET_HOST"; then
-        die "Host \"${TARGET_HOST}\" (from ${source}) is not of the form <name>-cn (lower case, digits, \"-\", ending in -cn). Nothing was changed. Re-run with the metrics host the rollout page lists for this GC: ... | sudo bash -s -- --host <name>-cn"
+        die "Host \"${TARGET_HOST}\" (from ${source}) is not of the form <name>-cn (lower case, digits, \"-\", ending in -cn). Nothing was changed. Re-run with: ... | sudo bash -s -- --host <name>-cn"
     fi
-    info "This node reports as host=${TARGET_HOST} (from ${source}). It must match the metrics host on the rollout page."
+    info "This node reports as host=${TARGET_HOST} (from ${source})."
+    if [ -n "$orig" ] && [ "$TARGET_HOST" != "$(normalize_hostname "$orig")" ]; then
+        warn "\"${orig}\" had no -cn, or characters the ingest side drops, so it was changed to ${TARGET_HOST}."
+        warn "If the rollout page lists another metrics host for this GC, pick ${TARGET_HOST} in the page's host picker, or re-run with --host <that host>."
+    fi
 }
 
 main() {
