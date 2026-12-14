@@ -10,6 +10,13 @@
 #
 # Usage:
 #   curl -sSL https://raw.githubusercontent.com/kaiachain/telegraf_update/main/kaia-cn-v3-telegrafupdate.sh | sudo bash
+#
+# The node reports metrics and logs as host "<name>-cn". The script derives
+# that from the existing telegraf hostname and stops, changing nothing, when
+# the result is not of that form. Set it explicitly to the metrics host the
+# rollout page lists for this GC:
+#   curl -sSL .../kaia-cn-v3-telegrafupdate.sh | sudo bash -s -- --host binance-cn
+#   (or METRICS_HOST=binance-cn in the environment)
 # =============================================================================
 
 set -euo pipefail
@@ -21,6 +28,14 @@ NETWORK="mainnet"
 INFLUX_URL="${INFLUX_URL:-http://metrics.node.kaia.io:45560}"
 INFLUX_DB="${INFLUX_DB:-kaia-network-monitoring}"
 DEFAULT_EXE="kcn"
+DEFAULT_PROM_URLS='[ "http://localhost:61001/metrics" ]'
+# Explicit metrics host (--host or METRICS_HOST); empty = derive it.
+METRICS_HOST="${METRICS_HOST:-}"
+# The host this run writes to telegraf and Fluent Bit; set by resolve_target_host.
+TARGET_HOST=""
+# Every telegraf file this run changed, as "target<TAB>backup", so a config
+# that fails the final telegraf --test can be put back as a whole.
+TELEGRAF_BACKUPS=()
 FLUENTBIT_INSTALL_URL="${FLUENTBIT_INSTALL_URL:-https://raw.githubusercontent.com/fluent/fluent-bit/master/install.sh}"
 FLUENTBIT_BIN="/opt/fluent-bit/bin/fluent-bit"
 FLUENTBIT_CONF_DIR="/etc/fluent-bit"
@@ -64,7 +79,7 @@ CHANGED=0
 # this node already uses. Shared by the real-write path and the preview path
 # below so both always render identically. ──────────────────────────────────
 render_conf() {
-    local hostname="$1" exe="$2"
+    local hostname="$1" exe="$2" prom_urls="${3:-$DEFAULT_PROM_URLS}"
     cat << EOF
 [global_tags]
 # Change "cn" to "pn" for PN installation
@@ -78,7 +93,7 @@ hostname = "${hostname}"
   exe = "${exe}"
 
 [inputs.prometheus]
-urls = [ "http://localhost:61001/metrics" ]
+urls = ${prom_urls}
 
 [[outputs.influxdb]]
   urls = ["${INFLUX_URL}"]
@@ -98,6 +113,45 @@ normalize_hostname() {
         *-cn*) h="${h%-cn*}-cn" ;;
     esac
     echo "$h"
+}
+
+# ── A host the ingest side accepts as a mainnet CN: lower case letters,
+# digits and "-", ending in "-cn", at most 63 characters. Anything else is
+# either labelled network="unknown" (so the rollout page cannot see the
+# node) or, with "_" or ".", dropped by the ingest relabeling altogether. ──
+valid_cn_host() {
+    [[ "$1" =~ ^[a-z0-9][a-z0-9-]{0,59}-cn$ ]]
+}
+
+# ── Record a telegraf file this run changed, for restore_telegraf_backups. ─
+record_telegraf_backup() {
+    TELEGRAF_BACKUPS+=("$1"$'\t'"$2")
+}
+
+# ── Put back every telegraf file this run changed, newest change first. ────
+restore_telegraf_backups() {
+    local i entry
+    for (( i=${#TELEGRAF_BACKUPS[@]}-1; i>=0; i-- )); do
+        entry="${TELEGRAF_BACKUPS[$i]}"
+        cp -p "${entry#*$'\t'}" "${entry%%$'\t'*}"
+        warn "Restored ${entry%%$'\t'*} from ${entry#*$'\t'}"
+    done
+}
+
+# ── The value of `urls` under [inputs.prometheus] / [[inputs.prometheus]] in
+# a conf file, as written (one line, "[ ... ]"). Empty when absent or not on
+# one line. Only that section is read: [[outputs.influxdb]] has a urls too. ─
+prom_urls_value() {
+    awk '
+        /^[[:space:]]*\[/ {
+            sec = $0; gsub(/[[:space:]\[\]]/, "", sec); in_prom = (sec == "inputs.prometheus"); next
+        }
+        in_prom && /^[[:space:]]*urls[[:space:]]*=/ {
+            v = $0; sub(/^[[:space:]]*urls[[:space:]]*=[[:space:]]*/, "", v); sub(/[[:space:]]*(#.*)?$/, "", v)
+            if (v ~ /^\[.*\]$/) print v
+            exit
+        }
+    ' "$1"
 }
 
 # ── Find the existing per-node conf under telegraf.d/, if any. ─────────────
@@ -123,7 +177,7 @@ migrate_node_conf() {
         warn "No kaia.conf or klaytn.conf found under ${CONF_DIR}/ — not creating one."
         warn "Preview of what would be written to ${CONF_DIR}/kaia.conf for this host:"
         echo "----------------------------------------"
-        render_conf "$(uname -n)" "${DEFAULT_EXE}"
+        render_conf "${TARGET_HOST}" "${DEFAULT_EXE}"
         echo "----------------------------------------"
         return
     fi
@@ -160,15 +214,25 @@ migrate_node_conf() {
         exe_val="${DEFAULT_EXE}"
     fi
 
+    # Keep the node's own prometheus endpoint: kcn's metrics port can differ
+    # from the default, and without it the klaytn_* metrics stop.
+    local prom_urls
+    prom_urls="$(prom_urls_value "$target")"
+    if [ -z "$prom_urls" ]; then
+        warn "${target} has no one-line urls under [inputs.prometheus] — using ${DEFAULT_PROM_URLS}."
+        prom_urls="$DEFAULT_PROM_URLS"
+    fi
+
     local backup
     backup="${target}.bak.$(date +%Y%m%d%H%M%S)"
     cp -p "$target" "$backup"
+    record_telegraf_backup "$target" "$backup"
     # cp (not mv) so $target keeps its original mode/owner/SELinux context.
-    render_conf "$hostname_val" "$exe_val" > "${target}.tmp"
+    render_conf "$TARGET_HOST" "$exe_val" "$prom_urls" > "${target}.tmp"
     cp "${target}.tmp" "$target"
     rm -f "${target}.tmp"
 
-    info "Migrated ${target} (hostname=${hostname_val}, exe=${exe_val}, backup: ${backup})"
+    info "Migrated ${target} (hostname=${TARGET_HOST}, exe=${exe_val}, prometheus urls=${prom_urls}, backup: ${backup})"
     CHANGED=1
 }
 
@@ -181,7 +245,7 @@ normalize_node_conf_hostname() {
     [ -n "$target" ] || return 0
     hostname_val=$(sed -n 's/^[[:space:]]*hostname[[:space:]]*=[[:space:]]*"\(.*\)"[[:space:]]*$/\1/p' "$target" | head -n1)
     [ -n "$hostname_val" ] || return 0
-    new_val="$(normalize_hostname "$hostname_val")"
+    new_val="$TARGET_HOST"
     if [ "$new_val" = "$hostname_val" ]; then
         info "hostname \"${hostname_val}\" is already canonical"
         return
@@ -190,6 +254,7 @@ normalize_node_conf_hostname() {
     local backup
     backup="${target}.bak.$(date +%Y%m%d%H%M%S)"
     cp -p "$target" "$backup"
+    record_telegraf_backup "$target" "$backup"
     # Same quoting as the read above; the old value is matched literally.
     awk -v old="$hostname_val" -v new="$new_val" '
         !done && $0 ~ /^[[:space:]]*hostname[[:space:]]*=/ && index($0, "\"" old "\"") {
@@ -339,6 +404,7 @@ ensure_node_info_block() {
         cp -p "$backup" "$target"
         return
     fi
+    record_telegraf_backup "$target" "$backup"
     info "Set kaia_node_info address=${NODE_ADDRESS} in ${target} (backup: ${backup})"
     CHANGED=1
 }
@@ -385,6 +451,7 @@ patch_agent_intervals() {
     local backup
     backup="${TELEGRAF_CONF}.bak.$(date +%Y%m%d%H%M%S)"
     cp -p "$TELEGRAF_CONF" "$backup"
+    record_telegraf_backup "$TELEGRAF_CONF" "$backup"
     cp "$tmp" "$TELEGRAF_CONF"
     rm -f "$tmp"
     info "Patched ${TELEGRAF_CONF}: interval=\"10s\", round_interval=true, flush_interval=\"10s\" under [agent] (backup: ${backup})"
@@ -610,7 +677,7 @@ install_log_shipper() {
     if [ "$legacy" -eq 0 ] \
         && systemctl is-active "$FLUENTBIT_SERVICE" > /dev/null 2>&1 \
         && grep -qF "$LOG_CONF_MARKER" "$FLUENTBIT_MAIN_CONF" 2> /dev/null \
-        && [ "$current_instance" = "$(normalize_hostname "$current_instance")" ]; then
+        && [ "$current_instance" = "$TARGET_HOST" ]; then
         info "${FLUENTBIT_SERVICE} already active with this script's config — skip log shipper setup."
         return
     fi
@@ -628,14 +695,10 @@ install_log_shipper() {
         return
     fi
 
-    # Keep the instance an existing kaia-logs.conf already ships under (a
-    # migrated node keeps its log stream); otherwise use the telegraf
-    # hostname, same as the metrics side. Either way in its canonical form,
-    # the same name normalize_node_conf_hostname gives the metrics side.
+    # The same host the metrics side reports as (TARGET_HOST), so a node is
+    # one identity across metrics and logs.
     local instance ts main_backup="" log_backup=""
-    instance="$current_instance"
-    [ -n "$instance" ] || instance="$(get_node_instance)"
-    instance="$(normalize_hostname "$instance")"
+    instance="$TARGET_HOST"
 
     ts="$(date +%Y%m%d%H%M%S)"
     mkdir -p "$FLUENTBIT_CONF_DIR" "$FLUENTBIT_STORAGE_DIR"
@@ -689,7 +752,32 @@ install_log_shipper() {
     fi
 }
 
+# ── Decide the host this node reports as, before anything is changed: the
+# explicit --host / METRICS_HOST, else the existing telegraf hostname (or
+# `uname -n` when there is no conf) in canonical form. Stops the run when the
+# result is not a valid "<name>-cn" host. ──────────────────────────────────
+resolve_target_host() {
+    local source
+    if [ -n "$METRICS_HOST" ]; then
+        TARGET_HOST="$METRICS_HOST"; source="--host / METRICS_HOST"
+    else
+        TARGET_HOST="$(normalize_hostname "$(get_node_instance)")"; source="the existing telegraf hostname"
+    fi
+    if ! valid_cn_host "$TARGET_HOST"; then
+        die "Host \"${TARGET_HOST}\" (from ${source}) is not of the form <name>-cn (lower case, digits, \"-\", ending in -cn). Nothing was changed. Re-run with the metrics host the rollout page lists for this GC: ... | sudo bash -s -- --host <name>-cn"
+    fi
+    info "This node reports as host=${TARGET_HOST} (from ${source}). It must match the metrics host on the rollout page."
+}
+
 main() {
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --host) [ $# -ge 2 ] || die "--host needs a value"; METRICS_HOST="$2"; shift 2 ;;
+            --host=*) METRICS_HOST="${1#--host=}"; shift ;;
+            *) die "Unknown argument: $1 (supported: --host <name>-cn)" ;;
+        esac
+    done
+
     echo "============================================================"
     echo "  Kaia CN Telegraf v3 Update [MAINNET]"
     echo "  Target DB: ${INFLUX_URL}/${INFLUX_DB}"
@@ -698,6 +786,7 @@ main() {
 
     (( EUID == 0 )) || die "Must be run as root: sudo $0"
     command -v telegraf > /dev/null 2>&1 || die "telegraf not found"
+    resolve_target_host
 
     migrate_node_conf
     normalize_node_conf_hostname
@@ -707,6 +796,18 @@ main() {
     install_log_shipper
 
     if [ "$CHANGED" -eq 1 ]; then
+        # The whole telegraf config, as the service will load it, before any
+        # reload: a config telegraf cannot parse would stop it on reload and
+        # take this node's metrics out. On failure every telegraf file this
+        # run changed is put back and telegraf is left running as it was.
+        local test_out
+        if ! test_out=$(timeout 120 telegraf --config "$TELEGRAF_CONF" --config-directory "$CONF_DIR" --test 2>&1 > /dev/null); then
+            warn "telegraf --test failed on the new config:"
+            printf '%s\n' "$test_out" | tail -n 20 >&2
+            restore_telegraf_backups
+            die "Telegraf config restored; telegraf was not reloaded. Fix the error above and re-run."
+        fi
+        info "telegraf --test passed on the new config"
         if systemctl is-active telegraf > /dev/null 2>&1; then
             systemctl reload telegraf \
                 && info "telegraf reloaded" \
