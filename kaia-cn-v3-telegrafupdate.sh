@@ -174,12 +174,12 @@ restore_telegraf_backups() {
 prom_sections_urls() {
     awk '
         function flush() { if (in_prom) print (v == "" ? "-" : v) }
-        /^[[:space:]]*\[/ {
+        /^[ \t]*\[/ {
             flush()
-            sec = $0; gsub(/[[:space:]\[\]]/, "", sec); in_prom = (sec == "inputs.prometheus"); v = ""; next
+            sec = $0; sub(/#.*/, "", sec); gsub(/[ \t\[\]]/, "", sec); in_prom = (sec == "inputs.prometheus"); v = ""; next
         }
-        in_prom && v == "" && /^[[:space:]]*urls[[:space:]]*=/ {
-            v = $0; sub(/^[[:space:]]*urls[[:space:]]*=[[:space:]]*/, "", v); sub(/[[:space:]]*(#.*)?$/, "", v)
+        in_prom && v == "" && /^[ \t]*urls[ \t]*=/ {
+            v = $0; sub(/^[ \t]*urls[ \t]*=[ \t]*/, "", v); sub(/[ \t]*(#.*)?$/, "", v)
             if (v !~ /^\[.*\]$/) v = "-"
         }
         END { flush() }
@@ -223,9 +223,10 @@ find_target_conf() {
 }
 
 # ── The hostname under [agent] in a conf file, when written as a plain
-# "..." value (a trailing # comment is fine). Empty otherwise. ─────────────
+# "..." or '...' value (a trailing # comment is fine). Empty otherwise. ────
 conf_hostname() {
-    sed -n 's/^[[:space:]]*hostname[[:space:]]*=[[:space:]]*"\([^"]*\)"[[:space:]]*\(#.*\)\{0,1\}$/\1/p' "$1" | head -n1
+    sed -n -e 's/^[[:space:]]*hostname[[:space:]]*=[[:space:]]*"\([^"]*\)"[[:space:]]*\(#.*\)\{0,1\}$/\1/p' \
+           -e "s/^[[:space:]]*hostname[[:space:]]*=[[:space:]]*'\\([^']*\\)'[[:space:]]*\\(#.*\\)\\{0,1\\}\$/\\1/p" "$1" | head -n1
 }
 
 # ── Migrate kaia.conf/klaytn.conf to the v3 format. Writes TARGET_HOST as the
@@ -289,6 +290,11 @@ migrate_node_conf() {
         warn "${target}: no kcn prometheus urls found (none on one line, or several [inputs.prometheus] sections and none on port 61001 or serving klaytn_* now) — using ${DEFAULT_PROM_URLS}."
         prom_urls="$DEFAULT_PROM_URLS"
     fi
+    local n_prom
+    n_prom="$(prom_sections_urls "$target" | wc -l | tr -d ' ')"
+    if [ "$n_prom" -gt 1 ]; then
+        warn "${target} has ${n_prom} [inputs.prometheus] sections; the migrated conf keeps only the kcn one (urls = ${prom_urls}). Move any other exporter to its own file under ${CONF_DIR}/ if it is still needed."
+    fi
 
     local backup
     backup="$(new_backup_path "$target")"
@@ -327,7 +333,7 @@ normalize_node_conf_hostname() {
     # empty value or a variable such as "${HOSTNAME}" (only with --host, as
     # resolve_target_host refuses to derive a host from those).
     awk -v new="$new_val" '
-        !done && /^[[:space:]]*hostname[[:space:]]*=/ {
+        !done && /^[ \t]*hostname[ \t]*=/ {
             if (!sub(/"[^"]*"/, "\"" new "\"")) sub(/=.*/, "= \"" new "\"")
             done = 1
         }
@@ -335,21 +341,27 @@ normalize_node_conf_hostname() {
     ' "$backup" > "${target}.tmp"
     cp "${target}.tmp" "$target"
     rm -f "${target}.tmp"
+    if [ "$(conf_hostname "$target")" != "$new_val" ]; then
+        restore_telegraf_backups
+        die "Could not rewrite the hostname line in ${target}; telegraf files restored, nothing reloaded. Contact the Kaia team."
+    fi
 
     info "Renamed hostname in ${target}: \"${hostname_val}\" -> ${new_val} (backup: ${backup})"
     CHANGED=1
 }
 
 # ── kcnd.conf of this node: the one kcnd's systemd unit / init script names,
-# else the usual locations. Empty when none exists. ────────────────────────
+# else the usual locations. Empty (and status 0, see find_target_conf) when
+# none exists. ─────────────────────────────────────────────────────────────
 find_kcnd_conf() {
     local f unit
     unit=$(systemctl cat kcnd 2>/dev/null || true)
     for f in $(printf '%s\n' "$unit" | grep -oE '/[^[:space:]"'\'']*kcnd\.conf' || true) \
              $(grep -ohE '/[^[:space:]"'\'']*kcnd\.conf' /etc/init.d/kcnd /usr/bin/kcnd 2>/dev/null || true) \
              /etc/kcnd/conf/kcnd.conf /var/kcnd/conf/kcnd.conf /kaia/kcnd/conf/kcnd.conf; do
-        [ -f "$f" ] && { echo "$f"; return; }
+        [ -f "$f" ] && { echo "$f"; return 0; }
     done
+    return 0
 }
 
 # ── One KEY=value from kcnd.conf (optional "export", quotes and a trailing
@@ -462,7 +474,7 @@ ensure_node_info_block() {
     # trailing blank lines, then append, so re-runs do not pile up blank lines.
     awk -v m="$NODE_INFO_MARKER" '
         $0 == m { skip = 5 } skip > 0 { skip--; next }
-        /^[[:space:]]*$/ { blank = blank $0 "\n"; next }
+        /^[ \t]*$/ { blank = blank $0 "\n"; next }
         { printf "%s", blank; blank = ""; print }
     ' "$backup" > "${target}.tmp"
     { echo; render_node_info_block "$NODE_ADDRESS"; } >> "${target}.tmp"
@@ -493,20 +505,20 @@ patch_agent_intervals() {
     local tmp
     tmp=$(mktemp)
     awk '
-        /^[[:space:]]*\[agent\][[:space:]]*$/ { in_agent=1; print; next }
-        in_agent && /^[[:space:]]*\[/ { in_agent=0 }
-        in_agent && /^[[:space:]]*#?[[:space:]]*interval[[:space:]]*=/ && $0 !~ /round_interval|flush_interval/ {
-            match($0, /^[[:space:]]*/); indent = substr($0, RSTART, RLENGTH)
+        /^[ \t]*\[agent\][ \t]*$/ { in_agent=1; print; next }
+        in_agent && /^[ \t]*\[/ { in_agent=0 }
+        in_agent && /^[ \t]*#?[ \t]*interval[ \t]*=/ && $0 !~ /round_interval|flush_interval/ {
+            match($0, /^[ \t]*/); indent = substr($0, RSTART, RLENGTH)
             print indent "interval = \"10s\""
             next
         }
-        in_agent && /^[[:space:]]*#?[[:space:]]*round_interval[[:space:]]*=/ {
-            match($0, /^[[:space:]]*/); indent = substr($0, RSTART, RLENGTH)
+        in_agent && /^[ \t]*#?[ \t]*round_interval[ \t]*=/ {
+            match($0, /^[ \t]*/); indent = substr($0, RSTART, RLENGTH)
             print indent "round_interval = true"
             next
         }
-        in_agent && /^[[:space:]]*#?[[:space:]]*flush_interval[[:space:]]*=/ {
-            match($0, /^[[:space:]]*/); indent = substr($0, RSTART, RLENGTH)
+        in_agent && /^[ \t]*#?[ \t]*flush_interval[ \t]*=/ {
+            match($0, /^[ \t]*/); indent = substr($0, RSTART, RLENGTH)
             print indent "flush_interval = \"10s\""
             next
         }
@@ -810,50 +822,64 @@ install_log_shipper() {
     fi
 }
 
-# ── The EnvironmentFile(s) of telegraf.service, one per line: what systemd
-# reports, else the packages' defaults (/etc/default/telegraf on deb,
-# /etc/sysconfig/telegraf on rpm). ─────────────────────────────────────────
+# ── The EnvironmentFile(s) of telegraf.service, one per line, as systemd
+# reports them ("EnvironmentFiles=/etc/default/telegraf (ignore_errors=yes)").
+# None when the unit has none. Without systemctl, the packages' defaults
+# (/etc/default/telegraf on deb, /etc/sysconfig/telegraf on rpm). ──────────
 telegraf_env_files() {
-    local files=""
     if command -v systemctl > /dev/null 2>&1; then
-        # "EnvironmentFiles=/etc/default/telegraf (ignore_errors=yes)"
-        files="$(systemctl show -p EnvironmentFiles telegraf 2>/dev/null \
-            | sed -n 's/^EnvironmentFiles=//p' | grep -oE '^/[^[:space:]]+' || true)"
-    fi
-    if [ -n "$files" ]; then
-        printf '%s\n' "$files"
+        systemctl show -p EnvironmentFiles telegraf 2>/dev/null \
+            | sed -n 's/^EnvironmentFiles=//p' | grep -oE '^/[^[:space:]]+' || true
     else
         printf '%s\n' /etc/default/telegraf /etc/sysconfig/telegraf
     fi
 }
 
-# ── Export the KEY=VALUE lines of a systemd EnvironmentFile. Read, never
+# ── The KEY=VALUE lines of an EnvironmentFile, one per line. Read, never
 # executed; surrounding single or double quotes are removed. ───────────────
-load_env_file() {
+env_file_vars() {
     local line key val
     while IFS= read -r line || [ -n "$line" ]; do
-        [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]] || continue
-        key="${BASH_REMATCH[2]}"; val="${BASH_REMATCH[3]}"
+        [[ "$line" =~ ^[[:space:]]*([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]] || continue
+        key="${BASH_REMATCH[1]}"; val="${BASH_REMATCH[2]}"
         val="${val%"${val##*[![:space:]]}"}"
         if [[ "$val" =~ ^\"(.*)\"$ ]] || [[ "$val" =~ ^\'(.*)\'$ ]]; then
             val="${BASH_REMATCH[1]}"
         fi
-        export "${key}=${val}"
+        printf '%s=%s\n' "$key" "$val"
     done < "$1"
 }
 
-# ── telegraf --test on the whole config, with the variables the service gets
-# from its EnvironmentFile(s), so a ${VAR} in a conf resolves as it will for
-# the service. Runs in a subshell: nothing is exported to the rest of this
-# script. Prints telegraf's log (stderr); returns its exit status, 124 when
-# it did not finish in 120 s. ────────────────────────────────────────────
+# ── telegraf --test on the whole config, in the environment the reload will
+# use. `systemctl reload` sends SIGHUP and telegraf re-reads its config with
+# the environment it already has, so while telegraf runs that is its own
+# (/proc/<MainPID>/environ); when it is stopped, its EnvironmentFile(s)
+# (a `systemctl start` reads those). Nothing else from this shell is passed
+# (env -i). Writes telegraf's metric output (stdout) to $1, prints its log
+# (stderr), and returns its exit status: 124, or 137 after the KILL that
+# follows 10 s later, when it did not finish within 120 s (telegraf catches
+# SIGTERM even in --test). ───────────────────────────────────────────────
 telegraf_config_test() {
-    (
+    local out_file="$1" pid="" kv f timeout_bin telegraf_bin
+    local -a envv=("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+    timeout_bin="$(command -v timeout)"; telegraf_bin="$(command -v telegraf)"
+    if command -v systemctl > /dev/null 2>&1; then
+        pid="$(systemctl show -p MainPID telegraf 2>/dev/null | sed -n 's/^MainPID=//p')"
+    fi
+    if [ -n "$pid" ] && [ "$pid" != 0 ] && [ -r "/proc/${pid}/environ" ]; then
+        while IFS= read -r -d '' kv; do
+            if [[ "$kv" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then envv+=("$kv"); fi
+        done < "/proc/${pid}/environ"
+    else
         while IFS= read -r f; do
-            if [ -r "$f" ]; then load_env_file "$f"; fi
+            [ -n "$f" ] && [ -r "$f" ] || continue
+            while IFS= read -r kv; do
+                if [ -n "$kv" ]; then envv+=("$kv"); fi
+            done <<< "$(env_file_vars "$f")"
         done <<< "$(telegraf_env_files)"
-        timeout 120 telegraf --config "$TELEGRAF_CONF" --config-directory "$CONF_DIR" --test 2>&1 > /dev/null
-    )
+    fi
+    env -i "${envv[@]}" "$timeout_bin" -k 10 120 "$telegraf_bin" \
+        --config "$TELEGRAF_CONF" --config-directory "$CONF_DIR" --test 2>&1 > "$out_file"
 }
 
 # ── Decide the host this node reports as, before anything is changed: the
@@ -865,11 +891,14 @@ telegraf_config_test() {
 # report under, or the same host on several nodes. ──────────────────────────
 resolve_target_host() {
     local source orig="" target
+    target="$(find_target_conf)"
+    if [ -n "$target" ] && ! grep -q '^[[:space:]]*hostname[[:space:]]*=' "$target"; then
+        die "${target} has no hostname line under [agent], so it is not the kaia.conf/klaytn.conf shape this script migrates (metrics and logs would report under different hosts). Nothing was changed. Contact the Kaia team."
+    fi
     if [ -n "$METRICS_HOST" ]; then
         TARGET_HOST="$METRICS_HOST"; source="--host / METRICS_HOST"
     else
         local rerun="Nothing was changed. Re-run with the metrics host the rollout page lists for this GC: ... | sudo bash -s -- --host <name>-cn"
-        target="$(find_target_conf)"
         [ -n "$target" ] || die "No kaia.conf or klaytn.conf under ${CONF_DIR}/, so this node's host cannot be read. ${rerun}"
         orig="$(conf_hostname "$target")"
         if [ -z "$orig" ] || [[ "$orig" == *'$'* ]]; then
@@ -920,23 +949,34 @@ main() {
         # initialised, so they are not config problems: warn and reload.
         #  - "input plugins recorded N errors": an input failed to gather (e.g.
         #    kcn down mid-upgrade: prometheus refused, procstat lookup_error).
-        #  - "starting input ...": a service input (socket_listener, statsd ...)
-        #    could not start, typically because the running telegraf holds its
-        #    port. Fatal in --test before telegraf 1.31. This script changes no
-        #    service input, so the running service already starts it.
-        #  - exit 124: the test did not finish in 120 s (an input hung).
+        #  - "starting input ...: ... address already in use": a service input
+        #    (socket_listener, statsd ...) cannot bind while the running
+        #    telegraf holds its port. Fatal in --test on older telegraf. Any
+        #    other start error is treated as a config error.
+        #  - exit 124/137 (did not finish within 120 s, an input hung) after at
+        #    least one metric was printed: the config loaded and every plugin
+        #    initialised. Without any metric it is not confirmed.
         # Anything else is a config error.
-        local test_out test_rc=0
-        test_out="$(telegraf_config_test)" || test_rc=$?
-        if [ "$test_rc" -eq 0 ]; then
+        local test_out test_rc=0 test_metrics
+        test_metrics="$(mktemp)"
+        test_out="$(telegraf_config_test "$test_metrics")" || test_rc=$?
+        if [ "$test_rc" -eq 124 ] || [ "$test_rc" -eq 137 ]; then
+            if grep -q '^> ' "$test_metrics"; then test_rc=hung; else test_rc=hung_empty; fi
+        fi
+        rm -f "$test_metrics"
+        if [ "$test_rc" = 0 ]; then
             info "telegraf --test passed on the new config"
-        elif [ "$test_rc" -eq 124 ]; then
-            warn "telegraf --test did not finish within 120 s (an input hung; a config error fails at once) — reloading."
+        elif [ "$test_rc" = hung ]; then
+            warn "telegraf --test printed metrics but did not finish within 120 s (an input hung) — reloading."
+        elif [ "$test_rc" = hung_empty ]; then
+            warn "telegraf --test did not finish within 120 s and printed no metrics, so the new config is not confirmed."
+            restore_telegraf_backups
+            die "Telegraf config restored; telegraf was not reloaded (Fluent Bit not touched). Check which input hangs (telegraf --test --input-filter <name>) and re-run."
         elif grep -qE 'input plugins recorded [0-9]+ errors' <<< "$test_out"; then
             warn "telegraf --test loaded the new config, but some inputs failed to gather right now (e.g. kcn not running):"
             printf '%s\n' "$test_out" | grep -E '^[0-9TZ:.-]* E! ' | tail -n 5 >&2 || true
-        elif grep -qiE 'starting input' <<< "$test_out"; then
-            warn "telegraf --test loaded the new config, but a service input could not start next to the running telegraf (e.g. its port is in use):"
+        elif grep -qiE 'starting input.*address already in use' <<< "$test_out"; then
+            warn "telegraf --test loaded the new config, but a service input could not bind next to the running telegraf (its port is in use):"
             printf '%s\n' "$test_out" | grep -iE 'starting input' | tail -n 5 >&2 || true
         else
             warn "telegraf --test failed on the new config:"
