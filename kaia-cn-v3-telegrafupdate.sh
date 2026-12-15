@@ -174,12 +174,12 @@ restore_telegraf_backups() {
 prom_sections_urls() {
     awk '
         function flush() { if (in_prom) print (v == "" ? "-" : v) }
-        /^[ \t]*\[/ {
+        /^[ \t\r]*\[/ {
             flush()
-            sec = $0; sub(/#.*/, "", sec); gsub(/[ \t\[\]]/, "", sec); in_prom = (sec == "inputs.prometheus"); v = ""; next
+            sec = $0; sub(/#.*/, "", sec); gsub(/[ \t\r\[\]]/, "", sec); in_prom = (sec == "inputs.prometheus"); v = ""; next
         }
-        in_prom && v == "" && /^[ \t]*urls[ \t]*=/ {
-            v = $0; sub(/^[ \t]*urls[ \t]*=[ \t]*/, "", v); sub(/[ \t]*(#.*)?$/, "", v)
+        in_prom && v == "" && /^[ \t\r]*urls[ \t\r]*=/ {
+            v = $0; sub(/^[ \t\r]*urls[ \t\r]*=[ \t\r]*/, "", v); sub(/[ \t\r]*(#.*)?$/, "", v)
             if (v !~ /^\[.*\]$/) v = "-"
         }
         END { flush() }
@@ -333,7 +333,7 @@ normalize_node_conf_hostname() {
     # empty value or a variable such as "${HOSTNAME}" (only with --host, as
     # resolve_target_host refuses to derive a host from those).
     awk -v new="$new_val" '
-        !done && /^[ \t]*hostname[ \t]*=/ {
+        !done && /^[ \t\r]*hostname[ \t\r]*=/ {
             if (!sub(/"[^"]*"/, "\"" new "\"")) sub(/=.*/, "= \"" new "\"")
             done = 1
         }
@@ -474,7 +474,7 @@ ensure_node_info_block() {
     # trailing blank lines, then append, so re-runs do not pile up blank lines.
     awk -v m="$NODE_INFO_MARKER" '
         $0 == m { skip = 5 } skip > 0 { skip--; next }
-        /^[ \t]*$/ { blank = blank $0 "\n"; next }
+        /^[ \t\r]*$/ { blank = blank $0 "\n"; next }
         { printf "%s", blank; blank = ""; print }
     ' "$backup" > "${target}.tmp"
     { echo; render_node_info_block "$NODE_ADDRESS"; } >> "${target}.tmp"
@@ -505,20 +505,20 @@ patch_agent_intervals() {
     local tmp
     tmp=$(mktemp)
     awk '
-        /^[ \t]*\[agent\][ \t]*$/ { in_agent=1; print; next }
-        in_agent && /^[ \t]*\[/ { in_agent=0 }
-        in_agent && /^[ \t]*#?[ \t]*interval[ \t]*=/ && $0 !~ /round_interval|flush_interval/ {
-            match($0, /^[ \t]*/); indent = substr($0, RSTART, RLENGTH)
+        /^[ \t\r]*\[agent\][ \t\r]*$/ { in_agent=1; print; next }
+        in_agent && /^[ \t\r]*\[/ { in_agent=0 }
+        in_agent && /^[ \t\r]*#?[ \t\r]*interval[ \t\r]*=/ && $0 !~ /round_interval|flush_interval/ {
+            match($0, /^[ \t\r]*/); indent = substr($0, RSTART, RLENGTH)
             print indent "interval = \"10s\""
             next
         }
-        in_agent && /^[ \t]*#?[ \t]*round_interval[ \t]*=/ {
-            match($0, /^[ \t]*/); indent = substr($0, RSTART, RLENGTH)
+        in_agent && /^[ \t\r]*#?[ \t\r]*round_interval[ \t\r]*=/ {
+            match($0, /^[ \t\r]*/); indent = substr($0, RSTART, RLENGTH)
             print indent "round_interval = true"
             next
         }
-        in_agent && /^[ \t]*#?[ \t]*flush_interval[ \t]*=/ {
-            match($0, /^[ \t]*/); indent = substr($0, RSTART, RLENGTH)
+        in_agent && /^[ \t\r]*#?[ \t\r]*flush_interval[ \t\r]*=/ {
+            match($0, /^[ \t\r]*/); indent = substr($0, RSTART, RLENGTH)
             print indent "flush_interval = \"10s\""
             next
         }
@@ -868,7 +868,8 @@ telegraf_config_test() {
     fi
     if [ -n "$pid" ] && [ "$pid" != 0 ] && [ -r "/proc/${pid}/environ" ]; then
         while IFS= read -r -d '' kv; do
-            if [[ "$kv" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then envv+=("$kv"); fi
+            # NOTIFY_SOCKET: the test is not the service; it must not notify systemd.
+            if [[ "$kv" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] && [[ "$kv" != NOTIFY_SOCKET=* ]]; then envv+=("$kv"); fi
         done < "/proc/${pid}/environ"
     else
         while IFS= read -r f; do
