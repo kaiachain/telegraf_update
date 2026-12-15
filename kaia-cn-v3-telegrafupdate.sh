@@ -19,6 +19,9 @@
 # page's host picker or set the host explicitly:
 #   curl -sSL .../kaia-cn-v3-telegrafupdate.sh | sudo bash -s -- --host binance-cn
 #   (or `| sudo METRICS_HOST=binance-cn bash`; set before `sudo`, sudo drops it)
+# --host is required when the hostname cannot be read as a plain "..." value
+# (no kaia.conf/klaytn.conf, an empty value, or a variable such as
+# ${HOSTNAME}); the script then stops before changing anything.
 # =============================================================================
 
 set -euo pipefail
@@ -164,35 +167,72 @@ restore_telegraf_backups() {
     done
 }
 
-# ── The value of `urls` under [inputs.prometheus] / [[inputs.prometheus]] in
-# a conf file, as written (one line, "[ ... ]"). Empty when absent or not on
-# one line. Only that section is read: [[outputs.influxdb]] has a urls too. ─
-prom_urls_value() {
+# ── One line per [inputs.prometheus] / [[inputs.prometheus]] section of a
+# conf file: its `urls` value as written (one line, "[ ... ]"), or "-" when
+# the section has none on one line. Only those sections are read:
+# [[outputs.influxdb]] has a urls too. ─────────────────────────────────────
+prom_sections_urls() {
     awk '
+        function flush() { if (in_prom) print (v == "" ? "-" : v) }
         /^[[:space:]]*\[/ {
-            sec = $0; gsub(/[[:space:]\[\]]/, "", sec); in_prom = (sec == "inputs.prometheus"); next
+            flush()
+            sec = $0; gsub(/[[:space:]\[\]]/, "", sec); in_prom = (sec == "inputs.prometheus"); v = ""; next
         }
-        in_prom && /^[[:space:]]*urls[[:space:]]*=/ {
+        in_prom && v == "" && /^[[:space:]]*urls[[:space:]]*=/ {
             v = $0; sub(/^[[:space:]]*urls[[:space:]]*=[[:space:]]*/, "", v); sub(/[[:space:]]*(#.*)?$/, "", v)
-            if (v ~ /^\[.*\]$/) print v
-            exit
+            if (v !~ /^\[.*\]$/) v = "-"
         }
+        END { flush() }
     ' "$1"
 }
 
-# ── Find the existing per-node conf under telegraf.d/, if any. ─────────────
+# ── The `urls` of the prometheus input that scrapes kcn, from a conf file.
+# One section: its urls. Several (e.g. a node_exporter one too): the one
+# naming kcn's default metrics port 61001, else the one whose endpoint serves
+# klaytn_* metrics right now. Empty when none qualifies; the caller then uses
+# the default and says so. ─────────────────────────────────────────────────
+kcn_prom_urls() {
+    local all v u body
+    all="$(prom_sections_urls "$1")"
+    [ -n "$all" ] || return 0
+    if [ "$(printf '%s\n' "$all" | wc -l)" -eq 1 ]; then
+        [ "$all" = "-" ] || echo "$all"
+        return 0
+    fi
+    v="$(printf '%s\n' "$all" | grep -m1 ':61001[/"]' || true)"
+    if [ -n "$v" ]; then echo "$v"; return 0; fi
+    command -v curl > /dev/null 2>&1 || return 0
+    while IFS= read -r v; do
+        [ "$v" != "-" ] || continue
+        for u in $(grep -oE 'https?://[^"]+' <<< "$v" || true); do
+            body="$(curl -s --max-time 3 "$u" 2>/dev/null || true)"
+            if grep -q '^klaytn_' <<< "$body"; then echo "$v"; return 0; fi
+        done
+    done <<< "$all"
+}
+
+# ── Find the existing per-node conf under telegraf.d/, if any. Returns 0
+# either way: under set -e, `x="$(find_target_conf)"` with no conf would
+# otherwise end the script without a message. ───────────────────────────────
 find_target_conf() {
     local f
     for f in "${CONF_DIR}/kaia.conf" "${CONF_DIR}/klaytn.conf"; do
-        [ -f "$f" ] && { echo "$f"; return; }
+        [ -f "$f" ] && { echo "$f"; return 0; }
     done
+    return 0
 }
 
-# ── Migrate kaia.conf/klaytn.conf to the v3 format. Preserves this node's
-# existing hostname/exe values; only the surrounding structure and the
-# InfluxDB output target change. Skips (not an error) when already migrated,
-# or when the existing file doesn't look like the expected v2 shape (so we
-# never guess at a hostname that isn't really there). When no conf file
+# ── The hostname under [agent] in a conf file, when written as a plain
+# "..." value (a trailing # comment is fine). Empty otherwise. ─────────────
+conf_hostname() {
+    sed -n 's/^[[:space:]]*hostname[[:space:]]*=[[:space:]]*"\([^"]*\)"[[:space:]]*\(#.*\)\{0,1\}$/\1/p' "$1" | head -n1
+}
+
+# ── Migrate kaia.conf/klaytn.conf to the v3 format. Writes TARGET_HOST as the
+# hostname and keeps this node's exe and kcn prometheus urls; the surrounding
+# structure and the InfluxDB output target change. Skips (not an error) when
+# already migrated, or when the existing file doesn't look like the expected
+# v2 shape (no hostname line). When no conf file
 # exists at all, nothing is written — the content that WOULD be created is
 # printed so an operator can create it (or re-run after a conf exists). ────
 migrate_node_conf() {
@@ -227,12 +267,13 @@ migrate_node_conf() {
         warn "${target} has network = \"${network_val}\", not \"${NETWORK}\" — re-migrating to fix it."
     fi
 
-    local hostname_val exe_val
-    hostname_val=$(sed -n 's/^[[:space:]]*hostname[[:space:]]*=[[:space:]]*"\(.*\)"[[:space:]]*$/\1/p' "$target" | head -n1)
+    local exe_val
     exe_val=$(sed -n 's/^[[:space:]]*exe[[:space:]]*=[[:space:]]*"\(.*\)"[[:space:]]*$/\1/p' "$target" | head -n1)
 
-    if [ -z "$hostname_val" ]; then
-        warn "${target} has no hostname = \"...\" under [agent] — doesn't look like the expected v2 shape, skip (no changes made)."
+    # The hostname written is TARGET_HOST, so only the line's presence matters
+    # here, not its value.
+    if ! grep -q '^[[:space:]]*hostname[[:space:]]*=' "$target"; then
+        warn "${target} has no hostname = ... under [agent] — doesn't look like the expected v2 shape, skip (no changes made)."
         return
     fi
     if [ -z "$exe_val" ]; then
@@ -243,9 +284,9 @@ migrate_node_conf() {
     # Keep the node's own prometheus endpoint: kcn's metrics port can differ
     # from the default, and without it the klaytn_* metrics stop.
     local prom_urls
-    prom_urls="$(prom_urls_value "$target")"
+    prom_urls="$(kcn_prom_urls "$target")"
     if [ -z "$prom_urls" ]; then
-        warn "${target} has no one-line urls under [inputs.prometheus] — using ${DEFAULT_PROM_URLS}."
+        warn "${target}: no kcn prometheus urls found (none on one line, or several [inputs.prometheus] sections and none on port 61001 or serving klaytn_* now) — using ${DEFAULT_PROM_URLS}."
         prom_urls="$DEFAULT_PROM_URLS"
     fi
 
@@ -269,8 +310,8 @@ normalize_node_conf_hostname() {
     local target hostname_val new_val
     target="$(find_target_conf)"
     [ -n "$target" ] || return 0
-    hostname_val=$(sed -n 's/^[[:space:]]*hostname[[:space:]]*=[[:space:]]*"\(.*\)"[[:space:]]*$/\1/p' "$target" | head -n1)
-    [ -n "$hostname_val" ] || return 0
+    grep -q '^[[:space:]]*hostname[[:space:]]*=' "$target" || return 0
+    hostname_val="$(conf_hostname "$target")"
     new_val="$TARGET_HOST"
     if [ "$new_val" = "$hostname_val" ]; then
         info "hostname \"${hostname_val}\" is already canonical"
@@ -281,17 +322,21 @@ normalize_node_conf_hostname() {
     backup="$(new_backup_path "$target")"
     cp -p "$target" "$backup"
     record_telegraf_backup "$target" "$backup"
-    # Same quoting as the read above; the old value is matched literally.
-    awk -v old="$hostname_val" -v new="$new_val" '
-        !done && $0 ~ /^[[:space:]]*hostname[[:space:]]*=/ && index($0, "\"" old "\"") {
-            sub(/"[^"]*"/, "\"" new "\""); done = 1
+    # The first hostname line, the one conf_hostname reads: its "..." value
+    # replaced, or everything after "=" when it has none. Also replaces an
+    # empty value or a variable such as "${HOSTNAME}" (only with --host, as
+    # resolve_target_host refuses to derive a host from those).
+    awk -v new="$new_val" '
+        !done && /^[[:space:]]*hostname[[:space:]]*=/ {
+            if (!sub(/"[^"]*"/, "\"" new "\"")) sub(/=.*/, "= \"" new "\"")
+            done = 1
         }
         { print }
     ' "$backup" > "${target}.tmp"
     cp "${target}.tmp" "$target"
     rm -f "${target}.tmp"
 
-    info "Renamed hostname in ${target}: ${hostname_val} -> ${new_val} (backup: ${backup})"
+    info "Renamed hostname in ${target}: \"${hostname_val}\" -> ${new_val} (backup: ${backup})"
     CHANGED=1
 }
 
@@ -542,19 +587,6 @@ detect_kaia_log_file() {
     done
 }
 
-# ── This node's `instance` tag value — must match what telegraf already
-# tags this host as (the `hostname` under [agent] in kaia.conf/klaytn.conf),
-# or the node ends up split across two identities in the metric and log
-# dashboards. Falls back to `uname -n` only when no conf exists yet. ────────
-get_node_instance() {
-    local target hostname_val
-    target="$(find_target_conf)"
-    if [ -n "$target" ]; then
-        hostname_val=$(sed -n 's/^[[:space:]]*hostname[[:space:]]*=[[:space:]]*"\(.*\)"[[:space:]]*$/\1/p' "$target" | head -n1)
-    fi
-    echo "${hostname_val:-$(uname -n)}"
-}
-
 # ── The kaia-logs.conf content, parameterized the same way render_conf is —
 # one render function shared by nothing else here since there's no preview
 # path (log shipping needs a real log file to point at, unlike the metrics
@@ -778,16 +810,71 @@ install_log_shipper() {
     fi
 }
 
+# ── The EnvironmentFile(s) of telegraf.service, one per line: what systemd
+# reports, else the packages' defaults (/etc/default/telegraf on deb,
+# /etc/sysconfig/telegraf on rpm). ─────────────────────────────────────────
+telegraf_env_files() {
+    local files=""
+    if command -v systemctl > /dev/null 2>&1; then
+        # "EnvironmentFiles=/etc/default/telegraf (ignore_errors=yes)"
+        files="$(systemctl show -p EnvironmentFiles telegraf 2>/dev/null \
+            | sed -n 's/^EnvironmentFiles=//p' | grep -oE '^/[^[:space:]]+' || true)"
+    fi
+    if [ -n "$files" ]; then
+        printf '%s\n' "$files"
+    else
+        printf '%s\n' /etc/default/telegraf /etc/sysconfig/telegraf
+    fi
+}
+
+# ── Export the KEY=VALUE lines of a systemd EnvironmentFile. Read, never
+# executed; surrounding single or double quotes are removed. ───────────────
+load_env_file() {
+    local line key val
+    while IFS= read -r line || [ -n "$line" ]; do
+        [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]] || continue
+        key="${BASH_REMATCH[2]}"; val="${BASH_REMATCH[3]}"
+        val="${val%"${val##*[![:space:]]}"}"
+        if [[ "$val" =~ ^\"(.*)\"$ ]] || [[ "$val" =~ ^\'(.*)\'$ ]]; then
+            val="${BASH_REMATCH[1]}"
+        fi
+        export "${key}=${val}"
+    done < "$1"
+}
+
+# ── telegraf --test on the whole config, with the variables the service gets
+# from its EnvironmentFile(s), so a ${VAR} in a conf resolves as it will for
+# the service. Runs in a subshell: nothing is exported to the rest of this
+# script. Prints telegraf's log (stderr); returns its exit status, 124 when
+# it did not finish in 120 s. ────────────────────────────────────────────
+telegraf_config_test() {
+    (
+        while IFS= read -r f; do
+            if [ -r "$f" ]; then load_env_file "$f"; fi
+        done <<< "$(telegraf_env_files)"
+        timeout 120 telegraf --config "$TELEGRAF_CONF" --config-directory "$CONF_DIR" --test 2>&1 > /dev/null
+    )
+}
+
 # ── Decide the host this node reports as, before anything is changed: the
 # explicit --host / METRICS_HOST (used as given, so it must already be a
-# valid "<name>-cn"), else canonical_host of the existing telegraf hostname
-# (or `uname -n` when there is no conf). ────────────────────────────────────
+# valid "<name>-cn"), else canonical_host of the existing telegraf hostname.
+# Without --host the hostname must be a plain "..." value in kaia.conf or
+# klaytn.conf. Nothing else is guessed: `uname -n`, or a variable such as
+# "${HOSTNAME}" taken literally, would give a host the metrics side does not
+# report under, or the same host on several nodes. ──────────────────────────
 resolve_target_host() {
-    local source orig=""
+    local source orig="" target
     if [ -n "$METRICS_HOST" ]; then
         TARGET_HOST="$METRICS_HOST"; source="--host / METRICS_HOST"
     else
-        orig="$(get_node_instance)"
+        local rerun="Nothing was changed. Re-run with the metrics host the rollout page lists for this GC: ... | sudo bash -s -- --host <name>-cn"
+        target="$(find_target_conf)"
+        [ -n "$target" ] || die "No kaia.conf or klaytn.conf under ${CONF_DIR}/, so this node's host cannot be read. ${rerun}"
+        orig="$(conf_hostname "$target")"
+        if [ -z "$orig" ] || [[ "$orig" == *'$'* ]]; then
+            die "The hostname in ${target} is empty, a variable or not a plain \"...\" value, so this node's host cannot be read from it. ${rerun}"
+        fi
         TARGET_HOST="$(canonical_host "$orig")"; source="the telegraf hostname \"${orig}\""
     fi
     if ! valid_cn_host "$TARGET_HOST"; then
@@ -829,17 +916,28 @@ main() {
         # reload: a config telegraf cannot parse would stop it on reload and
         # take this node's metrics out. On failure every telegraf file this
         # run changed is put back and telegraf is left running as it was.
-        # telegraf --test also exits 1 when an input fails to gather (e.g.
-        # kcn down mid-upgrade: prometheus refused, procstat lookup_error).
-        # That error ("input plugins recorded N errors") only comes after the
-        # config loaded and every plugin initialised, so it is not a config
-        # problem: warn and reload. Anything else is.
-        local test_out
-        if test_out=$(timeout 120 telegraf --config "$TELEGRAF_CONF" --config-directory "$CONF_DIR" --test 2>&1 > /dev/null); then
+        # Three failures come after the config loaded and every plugin
+        # initialised, so they are not config problems: warn and reload.
+        #  - "input plugins recorded N errors": an input failed to gather (e.g.
+        #    kcn down mid-upgrade: prometheus refused, procstat lookup_error).
+        #  - "starting input ...": a service input (socket_listener, statsd ...)
+        #    could not start, typically because the running telegraf holds its
+        #    port. Fatal in --test before telegraf 1.31. This script changes no
+        #    service input, so the running service already starts it.
+        #  - exit 124: the test did not finish in 120 s (an input hung).
+        # Anything else is a config error.
+        local test_out test_rc=0
+        test_out="$(telegraf_config_test)" || test_rc=$?
+        if [ "$test_rc" -eq 0 ]; then
             info "telegraf --test passed on the new config"
+        elif [ "$test_rc" -eq 124 ]; then
+            warn "telegraf --test did not finish within 120 s (an input hung; a config error fails at once) — reloading."
         elif grep -qE 'input plugins recorded [0-9]+ errors' <<< "$test_out"; then
             warn "telegraf --test loaded the new config, but some inputs failed to gather right now (e.g. kcn not running):"
             printf '%s\n' "$test_out" | grep -E '^[0-9TZ:.-]* E! ' | tail -n 5 >&2 || true
+        elif grep -qiE 'starting input' <<< "$test_out"; then
+            warn "telegraf --test loaded the new config, but a service input could not start next to the running telegraf (e.g. its port is in use):"
+            printf '%s\n' "$test_out" | grep -iE 'starting input' | tail -n 5 >&2 || true
         else
             warn "telegraf --test failed on the new config:"
             printf '%s\n' "$test_out" | tail -n 20 >&2
